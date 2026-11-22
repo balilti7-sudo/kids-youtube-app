@@ -7,6 +7,10 @@ function channelForPlaylist(id) {
   if (/^UUSH[A-Za-z0-9_-]{22}$/.test(id)) return 'UC' + id.slice(4);
   return null;
 }
+function isVisible(item) {
+  const privacy=item?.status?.privacyStatus;
+  return !privacy||privacy==='public';
+}
 function createRegistry(db) {
   async function lookup(request) {
     if (request.endpoint==='videos' && request.params.has('id')) {
@@ -25,7 +29,7 @@ function createRegistry(db) {
         .order('channel_id').limit(Number(request.params.get('maxResults') || 15)));
       // A local match is a directory result, not a complete YouTube search.
       return rows.length ? {items:rows.map(row=>({id:{channelId:row.channel_id},snippet:row.payload.snippet})),
-        safeTubeSource:'registry'} : null;
+        partial:true,safeTubeSource:'registry'} : null;
     }
     if (request.endpoint === 'channels' && request.params.has('id')) {
       const ids = request.params.get('id').split(',');
@@ -38,13 +42,15 @@ function createRegistry(db) {
     }
     return null;
   }
-  async function remember(request,payload) {
-    if (request.endpoint === 'videos' && request.params.has('id')) {
-      const returned = new Set((payload.items||[]).map(item=>item.id));
-      const missing = request.params.get('id').split(',').filter(id=>VIDEO.test(id)&&!returned.has(id));
-      // A successful upstream response omitting a requested ID must invalidate
-      // its previous individual metadata (deleted/private/unavailable).
-      if (missing.length) check(await db.from('youtube_videos_registry').delete().in('video_id',missing));
+  async function beginVideoRead(){
+    return check(await db.rpc('catalog_begin_video_read'));
+  }
+  async function remember(request,payload,ticket) {
+    if(request.endpoint==='videos'){
+      if(!ticket)throw new Error('Missing pre-fetch video observation ticket');
+      check(await db.rpc('catalog_publish_video_page',{
+        p_ids:request.params.get('id').split(','),p_items:payload.items,p_ticket:ticket
+      }));
     }
     if (request.endpoint === 'channels') {
       const rows = (payload.items||[]).filter(item=>CHANNEL.test(item.id)&&typeof item.snippet?.title==='string')
@@ -65,16 +71,7 @@ function createRegistry(db) {
     if (!channels.size) return;
     const known = check(await db.from('youtube_channels_registry').select('channel_id').in('channel_id',[...channels]));
     if (known.length) check(await db.from('youtube_catalog_channels').upsert(known.map(row=>({cache_key:request.key,channel_id:row.channel_id}))));
-    if (request.endpoint === 'videos') {
-      // Reuse individual video metadata across differently batched requests.
-      // A playlist/search snippet is not a videos.list payload; never store it
-      // here as though it contained duration/statistics or a verified video ID.
-      const knownIds = new Set(known.map(row=>row.channel_id));
-      const rows = (payload.items||[]).filter(item=>VIDEO.test(item.id)&&knownIds.has(item.snippet?.channelId))
-        .map(item=>({video_id:item.id,channel_id:item.snippet.channelId,payload:item,refreshed_at:new Date().toISOString()}));
-      if (rows.length) check(await db.from('youtube_videos_registry').upsert(rows));
-    }
   }
-  return {lookup,remember};
+  return {lookup,remember,beginVideoRead};
 }
-module.exports={createRegistry,channelForPlaylist,CHANNEL,VIDEO,check};
+module.exports={createRegistry,channelForPlaylist,CHANNEL,VIDEO,check,isVisible};

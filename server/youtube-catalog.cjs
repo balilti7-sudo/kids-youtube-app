@@ -1,6 +1,8 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
 const { createSearchQueue } = require('./search-queue.cjs');
+const localSearch = require('./youtube-local-search.cjs');
+const {recordMetric}=require('./youtube-quota-metrics.cjs');
 const ENDPOINTS = new Set(['channels', 'videos', 'playlistItems', 'playlists', 'search']);
 const FIELDS = {
   channels: new Set(['part','id','forHandle','forUsername','maxResults','pageToken']),
@@ -27,24 +29,26 @@ function canonicalRequest(endpoint, input) {
   const canonical = endpoint + '?' + params;
   return { endpoint, params, key: createHash('sha256').update(canonical).digest('hex'), bucket: endpoint === 'search' ? 'search' : 'read' };
 }
-function createCatalog({ store, fetchUpstream, registry, now = Date.now }) {
+function createCatalog({ store, fetchUpstream, registry, metric = ()=>{}, now = Date.now }) {
   const memory = new Map();
   const pending = new Map();
   const schedule = createSearchQueue({ concurrency: 32 });
-  const metrics = { requests:0, memoryHits:0, sharedHits:0, upstream:0, stale:0, unavailable:0 };
+  const metrics = { requests:0, memoryHits:0, sharedHits:0, upstream:0, stale:0, unavailable:0, finishErrors:0 };
   async function resolve(request) {
     metrics.requests++;
-    const cached = memory.get(request.key);
-    if (cached && cached.expires > now()) {metrics.memoryHits++;return cached.value;}
-    if (pending.has(request.key)) return pending.get(request.key);
+    const memoryKey=request.skipDirectory?'external:'+request.key:request.key;
+    const cached = memory.get(memoryKey);
+    if (cached && cached.expires > now()) {metrics.memoryHits++;if(cached.value)metric('cache_hit');return cached.value;}
+    if (pending.has(memoryKey)) return pending.get(memoryKey);
     const work = schedule(async () => {
-      if (registry) {
+      if (registry && !request.skipDirectory) {
         try {
           const local = await registry.lookup(request);
           if (local) {
+            metric(request.endpoint==='search'?'local_search':'cache_hit');
             const value={payload:local,stale:false};
             if(memory.size>=500)memory.delete(memory.keys().next().value);
-            memory.set(request.key,{value,expires:now()+60_000});
+            memory.set(memoryKey,{value,expires:now()+60_000});
             return value;
           }
         } catch { /* The normal catalog can still serve an existing response. */ }
@@ -61,8 +65,9 @@ function createCatalog({ store, fetchUpstream, registry, now = Date.now }) {
       const fallback = row.payload ? {payload:row.payload, stale:true} : null;
       let value;
       let fetchedPayload = null;
+      let videoTicket;
       if (!row.acquired) {
-        metrics.sharedHits++;
+        metrics.sharedHits++;if(row.payload)metric('cache_hit');
         const age = now() - Date.parse(row.refreshedAt || '');
         value = row.payload ? {payload:row.payload, stale:Boolean(row.invalidated) || age > (request.bucket === 'search' ? 3600 : 1800)*1000} : null;
       } else {
@@ -70,36 +75,63 @@ function createCatalog({ store, fetchUpstream, registry, now = Date.now }) {
         try {
           if (await store.takeBudget(request.bucket)) {
             metrics.upstream++;
+            if(request.endpoint==='search'){metric('search_list');if(request.params.has('pageToken'))metric('search_page');}
+            if(request.endpoint==='videos'&&registry?.beginVideoRead)videoTicket=await registry.beginVideoRead();
             const response = await fetchUpstream(request);
             quotaError = response.quotaError === true;
             if (response.ok && response.payload && Array.isArray(response.payload.items)) payload = response.payload;
-          }
+          } else metric('budget_blocked');
         } catch { /* Serve previous public metadata on temporary upstream failure. */ }
-        finally {await store.finish(request.key,owner,payload,request.bucket,quotaError);}
+        finally {
+          try { await store.finish(request.key,owner,payload,request.bucket,quotaError); }
+          catch {
+            // The database lease expires after 30 seconds even if this write
+            // fails. Do not retry upstream or discard already available data.
+            metrics.finishErrors++;
+          }
+        }
         fetchedPayload = payload;
         value = payload ? {payload, stale:false} : fallback;
       }
       // Only an actual upstream response renews registry freshness. Reading the
       // shared cache must not make old metadata look newly verified indefinitely.
       if (registry && fetchedPayload) {
-        try { await registry.remember(request,fetchedPayload); } catch { metrics.registryErrors=(metrics.registryErrors||0)+1; }
+        try { await registry.remember(request,fetchedPayload,videoTicket); } catch { metrics.registryErrors=(metrics.registryErrors||0)+1; }
       }
       if (value?.stale) metrics.stale++;
       if (!value) metrics.unavailable++;
       // Bounded memory in each replica, durable cache and refresh leases in Postgres.
       if (memory.size >= 500) memory.delete(memory.keys().next().value);
-      memory.set(request.key,{value,expires:now()+(value ? 60_000 : 2000)});
+      memory.set(memoryKey,{value,expires:now()+(value ? 60_000 : 2000)});
       return value;
     }).catch(error => {
       if (error.code !== 'SEARCH_BUSY') throw error;
       metrics.unavailable++;
       return null;
     });
-    pending.set(request.key,work);
-    try {return await work;} finally {pending.delete(request.key);}
+    pending.set(memoryKey,work);
+    try {return await work;} finally {pending.delete(memoryKey);}
   }
   return {resolve, metrics};
 }
+// A free Render web instance resumes its durable queue each time it wakes.
+function startRenderBackfill(db, apiKey) {
+  const {backfillOnce} = require('./youtube-catalog-backfill.cjs');
+  async function runPage() {
+    let delay = 5000;
+    try {
+      const result = await backfillOnce({db, apiKey, metric:recordMetric});
+      if (!result.outcome) delay = 60000;
+      else if (result.outcome !== 'page') delay = 15000;
+    } catch {
+      console.error('[catalog-worker] Backfill unavailable; retrying in one minute');
+      delay = 60000;
+    }
+    setTimeout(runPage, delay).unref();
+  }
+  setTimeout(runPage, 1000).unref();
+}
+
 function registerYoutubeCatalog(app) {
   if (process.env.YOUTUBE_CATALOG_ENABLED !== '1') return;
   const apiKey = process.env.YOUTUBE_CATALOG_API_KEY;
@@ -118,11 +150,18 @@ function registerYoutubeCatalog(app) {
   // Migrations 083/084 are required for the shared catalog. Accumulate public
   // metadata automatically; an explicit zero remains an operational rollback.
   const registry = process.env.YOUTUBE_REGISTRY_ENABLED !== '0' ? require('./youtube-registry.cjs').createRegistry(db) : null;
-  const catalog = createCatalog({store,registry,fetchUpstream:async request=>{
+  if (registry && process.env.RENDER === 'true' && process.env.YOUTUBE_INLINE_BACKFILL !== '0') {
+    startRenderBackfill(db, apiKey);
+  }
+  const catalog = createCatalog({store,registry,metric:recordMetric,fetchUpstream:async request=>{
     const url=new URL('https://www.googleapis.com/youtube/v3/'+request.endpoint);
     url.search=request.params.toString();url.searchParams.set('key',apiKey);
+    if(request.endpoint==='videos')url.searchParams.set('part',request.params.get('part')+',status');
     const response=await fetch(url,{signal:AbortSignal.timeout(8000)});
     const payload=await response.json();
+    if(response.ok&&request.endpoint==='videos'&&Array.isArray(payload.items)){
+      payload.items=payload.items.filter(item=>item.status?.privacyStatus==='public');
+    }
     const reasons=payload?.error?.errors?.map(e=>e.reason)||[];
     if (!response.ok) console.info('[youtube-api-error]', JSON.stringify({endpoint:request.endpoint,bucket:request.bucket,status:response.status,reasons}));
     return {ok:response.ok,payload,quotaError:reasons.some(r=>['quotaExceeded','dailyLimitExceeded'].includes(r))};
@@ -132,31 +171,34 @@ function registerYoutubeCatalog(app) {
   app.post('/api/youtube/catalog/:endpoint', async (req,res)=>{
     res.set('Cache-Control','private, no-store');
     let request;
-    try {request=canonicalRequest(req.params.endpoint,req.body);}catch{return res.status(400).json({error:{message:'Invalid catalog request'}});}
+    const route=req.params.endpoint;
+    const isSearch=localSearch.routes.has(route);
+    try {if(!isSearch)request=canonicalRequest(req.params.endpoint,req.body);}catch{return res.status(400).json({error:{message:'Invalid catalog request'}});}
     const authorization=String(req.headers.authorization||'');
     if(authorization.length>4096||! /^(Bearer|Child) \S+$/.test(authorization))return res.status(401).json({error:{message:'Authentication required'}});
     // Discovery across families is a parent operation, never child authorization.
-    if (authorization.startsWith('Child ') && request.endpoint==='search' && request.params.get('type')==='channel') {
-      return res.status(403).json({error:{message:'Parent authentication required'}});
+    if (authorization.startsWith('Child ') && ((isSearch && route!=='local-videos') || request?.endpoint==='search')) {
+      return res.status(403).json({error:{message:route==='search'?'Use scoped local video search':'Parent authentication required'}});
     }
     const authKey=createHash('sha256').update(authorization).digest('hex');
     let identity=authCache.get(authKey);
     try {
       if(!identity || identity.expires<Date.now()) {
         const [kind,token]=authorization.split(' ');
-        let valid=false;
-        if(kind==='Bearer'){const r=await db.auth.getUser(token);valid=Boolean(!r.error&&r.data.user);}
+        let valid=false,userId=null;
+        if(kind==='Bearer'){const r=await db.auth.getUser(token);valid=Boolean(!r.error&&r.data.user);userId=r.data?.user?.id;}
         else {const r=await rpc('child_get_device_state',{p_access_token:token});valid=Array.isArray(r)&&r.length>0&&!r[0].is_blocked;}
         if(!valid)return res.status(401).json({error:{message:'Authentication required'}});
         if(authCache.size>=10_000)authCache.delete(authCache.keys().next().value);
-        identity={expires:Date.now()+30_000,count:0};authCache.set(authKey,identity);
+        identity={userId,expires:Date.now()+30_000,count:0};authCache.set(authKey,identity);
       }
       if(++identity.count>120)return res.status(429).set('Retry-After','30').json({error:{message:'Please retry shortly'}});
+      if(isSearch)return res.json(await localSearch.search({route,body:req.body,identity,credential:authorization,db,catalog,canonicalRequest,secret:serviceKey,metric:recordMetric}));
       const result=await catalog.resolve(request);
       if(!result)return res.status(503).set('Retry-After','2').json({error:{message:'הרשימה מתעדכנת. נסו שוב בעוד זמן קצר.'}});
       res.set('X-SafeTube-Catalog-Stale',result.stale?'1':'0');
       return res.json(result.payload);
-    }catch{return res.status(503).set('Retry-After','10').json({error:{message:'עדכון הרשימה אינו זמין כרגע. נסו שוב.'}});}
+    }catch(error){if(isSearch&&[400,401,403,503].includes(error.status))return res.status(error.status).json({error:{message:error.message}});return res.status(503).set('Retry-After','10').json({error:{message:'עדכון הרשימה אינו זמין כרגע. נסו שוב.'}});}
   });
   // Operational counters contain no keys, tokens, users, or search text.
   const timer=setInterval(()=>console.log('[catalog-metrics]',JSON.stringify(catalog.metrics)),60_000);timer.unref();
