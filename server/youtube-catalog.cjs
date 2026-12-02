@@ -132,6 +132,37 @@ function startRenderBackfill(db, apiKey) {
   setTimeout(runPage, 1000).unref();
 }
 
+function createPublisherObserver(publisherDb) {
+  return async items => {
+    const { data, error } = await publisherDb.rpc('parent_content_observe_publishers', { p_items: items });
+    return !error && data === true;
+  };
+}
+
+// The Android picker looks up selected IDs directly, bypassing parent-content-search.
+// Persist proof from this vetted provider response before a parent receives the metadata.
+async function resolveCatalogMetadata(catalog, request, parent, observePublishers) {
+  const result = await catalog.resolve(request);
+  if (!result || result.stale || !parent || request.endpoint !== 'videos' ||
+      !request.params.get('part').split(',').includes('snippet')) return result;
+
+  const requested = new Set(request.params.get('id').split(','));
+  const { VIDEO, CHANNEL } = require('./youtube-registry.cjs');
+  const rows = result.payload?.items;
+  if (!Array.isArray(rows) || rows.length > requested.size) throw new Error('Invalid video metadata page');
+  const seen = new Set();
+  const publishers = rows.map(row => {
+    const id = row?.id;
+    const channelId = row?.snippet?.channelId;
+    if (!requested.has(id) || !VIDEO.test(id) || typeof channelId !== 'string' || !CHANNEL.test(channelId) ||
+        seen.has(id) || row.status?.privacyStatus !== 'public') throw new Error('Unverified video metadata');
+    seen.add(id);
+    return { id, channelId };
+  });
+  if (publishers.length && !await observePublishers(publishers)) throw new Error('Publisher verification unavailable');
+  return result;
+}
+
 function registerYoutubeCatalog(app) {
   if (process.env.YOUTUBE_CATALOG_ENABLED !== '1') return;
   const apiKey = process.env.YOUTUBE_CATALOG_API_KEY;
@@ -141,6 +172,7 @@ function registerYoutubeCatalog(app) {
   const {createClient} = require('@supabase/supabase-js');
   const db = createClient(supabaseUrl,serviceKey,{auth:{persistSession:false,autoRefreshToken:false}});
   require('./youtube-catalog-maintenance.cjs').startCatalogMaintenance(db);
+  const observePublishers = createPublisherObserver(db);
   const rpc = async (name,args) => {const result=await db.rpc(name,args);if(result.error)throw new Error('Catalog storage unavailable');return result.data;};
   const store = {
     claim:(key,owner,fresh)=>rpc('catalog_claim',{p_key:key,p_owner:owner,p_fresh_seconds:fresh}),
@@ -194,7 +226,7 @@ function registerYoutubeCatalog(app) {
       }
       if(++identity.count>120)return res.status(429).set('Retry-After','30').json({error:{message:'Please retry shortly'}});
       if(isSearch)return res.json(await localSearch.search({route,body:req.body,identity,credential:authorization,db,catalog,canonicalRequest,secret:serviceKey,metric:recordMetric}));
-      const result=await catalog.resolve(request);
+      const result=await resolveCatalogMetadata(catalog,request,Boolean(identity.userId),observePublishers);
       if(!result)return res.status(503).set('Retry-After','2').json({error:{message:'הרשימה מתעדכנת. נסו שוב בעוד זמן קצר.'}});
       res.set('X-SafeTube-Catalog-Stale',result.stale?'1':'0');
       return res.json(result.payload);
@@ -203,4 +235,4 @@ function registerYoutubeCatalog(app) {
   // Operational counters contain no keys, tokens, users, or search text.
   const timer=setInterval(()=>console.log('[catalog-metrics]',JSON.stringify(catalog.metrics)),60_000);timer.unref();
 }
-module.exports={canonicalRequest,createCatalog,registerYoutubeCatalog};
+module.exports={canonicalRequest,createCatalog,registerYoutubeCatalog,resolveCatalogMetadata,createPublisherObserver};
