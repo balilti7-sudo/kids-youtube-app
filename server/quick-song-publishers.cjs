@@ -17,7 +17,11 @@ function validSongs(songs) {
     new Set(songs.map(row => row.id)).size === songs.length;
 }
 
-// Only fixed public pages, no credentials, redirects, provider clients or Data API fallback.
+function publisherUnavailable() {
+  return Object.assign(new Error('Public song metadata unavailable'), {status:503, code:'quick_publisher_upstream_unavailable'});
+}
+
+// Read bounded public HTTPS responses; only the declared album redirect chain is allowed.
 async function readPublic(url, maxBytes, signal, request = fetch, redirectAllowed, finalAllowed) {
   const options = {redirect:'manual', signal:AbortSignal.any([signal, AbortSignal.timeout(4500)])};
   let response = await request(url, options);
@@ -26,11 +30,19 @@ async function readPublic(url, maxBytes, signal, request = fetch, redirectAllowe
     await response.body?.cancel();
     if (!location) return '';
     const target = new URL(location,url);
-    if (!redirectAllowed(target)) return '';
+    if (!redirectAllowed(target)) throw Object.assign(publisherUnavailable(), {stop:true});
     url = target.href;
     response = await request(url,options);
   }
-  if (!response.ok || !response.body || (finalAllowed && !finalAllowed(new URL(url)))) { await response.body?.cancel(); return ''; }
+  if ([403,408,429].includes(response.status) || response.status >= 500) {
+    await response.body?.cancel();
+    throw Object.assign(publisherUnavailable(), {stop:[403,429].includes(response.status)});
+  }
+  if (finalAllowed && !finalAllowed(new URL(url))) {
+    await response.body?.cancel();
+    throw Object.assign(publisherUnavailable(), {stop:true});
+  }
+  if (!response.ok || !response.body) { await response.body?.cancel(); return ''; }
   const reader = response.body.getReader();
   let length = 0;
   const chunks = [];
@@ -98,35 +110,61 @@ function authorChannel(html) {
   } finally { dom.window.close(); }
 }
 
-function feedEntries(xml) {
+// Public channel/release feeds identify the video uploader in the entry, not the feed owner.
+function feedEntries(xml, source) {
   const entries = new Map();
   if (!xml || /<!DOCTYPE|<!ENTITY/i.test(xml)) return entries;
+  const [param, expected] = String(source || '').split('=');
+  const album = param === 'playlist_id' && RELEASE.test(expected);
+  if (!album && (param !== 'channel_id' || !CHANNEL.test(expected))) return entries;
   const parser = new SaxesParser({xmlns:true});
-  let depth = 0, entry = null, field = null;
+  const path = [];
+  const feed = {};
+  let entry, field, target;
+  function collect(record, key) {
+    if (Object.hasOwn(record, key)) throw Error('Duplicate public metadata');
+    record[key] = '';
+    target = record;
+    field = key;
+  }
   parser.on('opentag', tag => {
-    depth++;
+    path.push(tag);
+    const depth = path.length;
+    target = field = null;
     if (depth === 1 && (tag.uri !== ATOM || tag.local !== 'feed')) throw Error('Invalid public feed');
-    if (depth === 2 && tag.uri === ATOM && tag.local === 'entry') entry = {};
-    if (depth === 3 && entry && tag.uri === YT && ['videoId','channelId'].includes(tag.local)) {
-      if (Object.hasOwn(entry, tag.local)) throw Error('Duplicate field');
-      field = tag.local; entry[field] = '';
+    if (depth === 2) {
+      if (tag.uri === ATOM && tag.local === 'entry') entry = {};
+      if (tag.uri === ATOM && tag.local === 'id') collect(feed,'id');
+      if (tag.uri === YT && ['channelId','playlistId'].includes(tag.local)) collect(feed,tag.local);
     }
+    if (!entry) return;
+    if (depth === 3 && tag.uri === ATOM && tag.local === 'id') collect(entry,'id');
+    if (depth === 3 && tag.uri === YT && ['videoId','channelId'].includes(tag.local)) collect(entry,tag.local);
+    if (depth === 3 && tag.uri === ATOM && tag.local === 'link' && tag.attributes.rel?.value === 'alternate') {
+      if (Object.hasOwn(entry,'watch')) throw Error('Duplicate watch link');
+      entry.watch = tag.attributes.href?.value;
+    }
+    if (depth === 4 && path[2].uri === ATOM && path[2].local === 'author' && tag.uri === ATOM && tag.local === 'uri') collect(entry,'author');
   });
-  parser.on('text', text => { if (field && depth === 3) entry[field] += text; });
+  parser.on('text', value => { if (target) target[field] += value; });
   parser.on('closetag', () => {
-    if (depth === 3) field = null;
-    if (depth === 2 && entry) {
+    if (path.length === 2 && entry) {
       const id = entry.videoId?.trim(), channel = entry.channelId?.trim();
-      if (id && VIDEO.test(id) && channel && CHANNEL.test(channel)) {
+      if (VIDEO.test(id || '') && CHANNEL.test(channel || '') && entry.id?.trim() === 'yt:video:' + id &&
+        entry.watch === YOUTUBE + '/watch?v=' + id && channelInPath(entry.author?.trim()) === channel) {
         if (entries.has(id) && entries.get(id) !== channel) throw Error('Conflicting publisher');
         entries.set(id, channel);
       }
       entry = null;
     }
-    depth--;
+    target = field = null;
+    path.pop();
   });
   parser.write(xml).close();
-  return entries;
+  const matches = album
+    ? feed.id?.trim() === 'yt:playlist:' + expected && feed.playlistId?.trim() === expected && feed.channelId?.trim() === 'UCBR8-60-B28hp2BmDPdntcQ'
+    : feed.id?.trim() === 'yt:channel:' + expected && feed.channelId?.trim() === expected;
+  return matches ? entries : new Map();
 }
 
 // The standard Music album URL supplies a canonical auto-release playlist, even in lightweight HTML.
@@ -141,7 +179,7 @@ async function releaseForBrowse(hint, signal, request) {
     if (url.origin !== 'https://consent.youtube.com' || url.pathname !== '/m' || url.username || url.password) return false;
     try { return isAlbum(new URL(url.searchParams.get('continue'))); } catch { return false; }
   }
-  // GET only. If a consent screen needs a choice, its HTML lacks the public release canonical.
+  // GET only. If a consent screen needs a choice, stop before interpreting it.
   const html = await readPublic(MUSIC + albumPath, 2000000, signal, request, mayRedirect, isAlbum);
   if (!html.includes('OLAK5uy_')) return null;
   const dom = new (require('jsdom').JSDOM)(html);
@@ -160,33 +198,42 @@ async function releaseForBrowse(hint, signal, request) {
 function publicSources(signal, request) {
   const memo = new Map();
   const once = (key, load) => {
-    if (!memo.has(key)) memo.set(key, load().catch(() => null));
+    if (!memo.has(key)) memo.set(key, load());
     return memo.get(key);
   };
   const page = (url, max) => readPublic(url, max, signal, request);
-  const feed = param => once(param, async () => feedEntries(await page(YOUTUBE + '/feeds/videos.xml?' + param, 262144)));
+  const feed = param => once(param, async () => feedEntries(await page(YOUTUBE + '/feeds/videos.xml?' + param, 262144), param));
   return async ({id, album}) => {
-    // Official release playlist hints select a public feed; the provider supplies its entry IDs.
-    const albumEntry = async () => {
-      if (!album) return null;
-      const release = BROWSE.test(album) ? await once(album, () => releaseForBrowse(album,signal,request)) : album;
-      return release && (await feed('playlist_id=' + release))?.get(id);
-    };
+    let interrupted = false;
+    async function optional(load) {
+      try { return await load(); }
+      catch (err) {
+        if (err?.stop || signal.aborted) throw err;
+        interrupted = true;
+        return null;
+      }
+    }
+    // The verified entry in YouTube's auto-release includes the exact watch link, uploader
+    // and author URI. It is complete proof even when the optional oEmbed service is down.
+    if (album) {
+      const release = BROWSE.test(album) ? await optional(() => once(album, () => releaseForBrowse(album,signal,request))) : album;
+      if (release) {
+        const channel = (await optional(() => feed('playlist_id=' + release)))?.get(id);
+        if (channel) return channel;
+      }
+    }
     const watch = YOUTUBE + '/watch?v=' + id;
-    const [albumChannel,oembed] = await Promise.all([
-      albumEntry(), page(YOUTUBE + '/oembed?' + new URLSearchParams({url:watch, format:'json'}), 16384),
-    ]);
-    if (!oembed) return null;
-    const author = providerUrl(JSON.parse(oembed).author_url);
+    const oembed = await optional(() => page(YOUTUBE + '/oembed?' + new URLSearchParams({url:watch, format:'json'}), 16384));
+    const author = oembed && providerUrl(JSON.parse(oembed).author_url);
     let channel = author && channelInPath(author.href);
     if (!channel && author && /^\/@[^/?#]{1,256}\/?$/u.test(author.pathname) && !author.search && !author.hash) {
-      channel = await once(author.href, async () => authorChannel(await page(YOUTUBE + author.pathname, 2000000)));
+      channel = await optional(() => once(author.href, async () => authorChannel(await page(YOUTUBE + author.pathname, 2000000))));
     }
-    if (channel && albumChannel === channel) return channel;
-    if (channel && (await feed('channel_id=' + channel))?.get(id) === channel) return channel;
-    // oEmbed works for unlisted links too; on its own it is insufficient to register a new publisher.
-    const fromWatch = listedWatchPublisher(await page(watch, 2000000), id);
-    return fromWatch && (!channel || fromWatch === channel) ? fromWatch : null;
+    if (channel && (await optional(() => feed('channel_id=' + channel)))?.get(id) === channel) return channel;
+    const fromWatch = await optional(async () => listedWatchPublisher(await page(watch, 2000000), id));
+    if (fromWatch && (!channel || fromWatch === channel)) return fromWatch;
+    if (interrupted) throw publisherUnavailable();
+    return null;
   };
 }
 
@@ -206,17 +253,22 @@ function createQuickPublisherLookup(db, observe, request = fetch) {
     const signal = AbortSignal.timeout(12000);
     const resolve = publicSources(signal, request);
     const discovered = [];
-    let index = 0;
+    let index = 0, upstreamFailed = false, providerStopped = false;
     async function worker() {
-      while (index < missing.length && !cancelled() && !signal.aborted) {
+      while (index < missing.length && !providerStopped && !cancelled() && !signal.aborted) {
         const song = missing[index++];
         const key = song.id + ':' + (song.album || '');
         if (!pending.has(key)) {
-          if (pending.size >= 24) break;
-          pending.set(key, resolve(song).catch(() => null).finally(() => pending.delete(key)));
+          if (pending.size >= 24) { upstreamFailed = true; break; }
+          pending.set(key, resolve(song).finally(() => pending.delete(key)));
         }
-        const channelId = await pending.get(key);
-        if (channelId) discovered.push({id:song.id, channelId});
+        try {
+          const channelId = await pending.get(key);
+          if (channelId) discovered.push({id:song.id, channelId});
+        } catch (error) {
+          upstreamFailed = true;
+          if (error?.stop) providerStopped = true;
+        }
       }
     }
     await Promise.all(Array.from({length:Math.min(4,missing.length)}, worker));
@@ -227,6 +279,7 @@ function createQuickPublisherLookup(db, observe, request = fetch) {
       if (!observed && !known.size) throw Error('Publisher persistence unavailable');
       if (observed) for (const item of discovered) known.set(item.id, item.channelId);
     }
+    if (!known.size && (upstreamFailed || signal.aborted)) throw publisherUnavailable();
     return ids.filter(id => known.has(id)).map(id => ({id,channelId:known.get(id)}));
   };
 }

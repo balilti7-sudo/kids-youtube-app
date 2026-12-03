@@ -18,6 +18,7 @@ function createParentSearchHandler({ catalog, canonicalRequest, authorize, obser
   const attempts = new Map();
   return async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
+    if (quickPublishers) res.set('X-SafeTube-Publisher-Version', '2');
     try {
       const { ownerId, deviceId, pin, q, playlistId, pageToken } = req.body || {};
       const auth = String(req.headers.authorization || '');
