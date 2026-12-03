@@ -198,6 +198,9 @@ function registerYoutubeCatalog(app) {
     if (!response.ok) console.info('[youtube-api-error]', JSON.stringify({endpoint:request.endpoint,bucket:request.bucket,status:response.status,reasons}));
     return {ok:response.ok,payload,quotaError:reasons.some(r=>['quotaExceeded','dailyLimitExceeded'].includes(r))};
   }});
+  const {createParentContentRoutes} = require('./parent-content-search.cjs');
+  const parentRoutes = createParentContentRoutes({createClient, supabaseUrl, publisherDb:db, observePublishers});
+  app.post('/api/youtube/catalog/quick-song-publishers', parentRoutes.get('quick-song-publishers'));
   // Validation is cached briefly per credential, never shared through public CDN caches.
   const authCache = new Map();
   app.post('/api/youtube/catalog/:endpoint', async (req,res)=>{
