@@ -171,7 +171,7 @@ function registerYoutubeCatalog(app) {
   if (!apiKey || !serviceKey || !supabaseUrl) throw new Error('YouTube catalog server configuration missing');
   const {createClient} = require('@supabase/supabase-js');
   const db = createClient(supabaseUrl,serviceKey,{auth:{persistSession:false,autoRefreshToken:false}});
-  require('./youtube-catalog-maintenance.cjs').startCatalogMaintenance(db);
+  // Retire the legacy catalog-wide cleanup timer. Keep the existing catalog readable.
   const observePublishers = createPublisherObserver(db);
   const rpc = async (name,args) => {const result=await db.rpc(name,args);if(result.error)throw new Error('Catalog storage unavailable');return result.data;};
   const store = {
