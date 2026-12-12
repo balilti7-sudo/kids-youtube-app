@@ -18,6 +18,8 @@ function canonicalRequest(endpoint, input) {
     if (!FIELDS[endpoint].has(name) || typeof input[name] !== 'string' || input[name].length > 600) throw new Error('Invalid parameter');
     let value = input[name].trim();
     if (name === 'id' || name === 'part') value = [...new Set(value.split(',').map(v=>v.trim()).filter(Boolean))].sort().join(',');
+    // Android 1.1.185 includes status in playback probes. The server already requests it.
+    if (endpoint === 'videos' && name === 'part' && value === 'contentDetails,snippet,status') value = 'contentDetails,snippet';
     if (name === 'q') value = value.replace(/\s+/g, ' ');
     params.set(name, value);
   }
