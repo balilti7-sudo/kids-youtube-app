@@ -52,4 +52,24 @@ async function backfillOnce({db,apiKey,fetchImpl=fetch,metric=()=>{}}){
   const committed=await rpc('catalog_finish_backfill',{p_owner:owner,p_channel:channel,p_mode:mode,p_next:next,p_ids:ids,p_items:items,p_details:details});
   return {pages:committed&&mode==='page'?1:0,outcome:committed?mode:'lease_expired'};
 }
-module.exports={backfillOnce};
+// Per worker process. Only pace historical imports, never interactive catalog reads.
+function createBackfillPacer(now = () => performance.now(), random = Math.random) {
+  let due = 0, failures = 0;
+  function schedule(ms) {
+    const delay = ms + Math.floor(random() * 1000);
+    due = now() + delay;
+    return delay;
+  }
+  return {
+    ready: () => now() >= due,
+    finish(result, elapsed) {
+      if (!result || elapsed >= 10000 || (result.outcome && result.outcome !== 'page')) {
+        failures = Math.min(failures + 1, 5);
+        return schedule(Math.min(900000, 60000 * 2 ** (failures - 1)));
+      }
+      failures = 0;
+      return schedule(result.pages === 1 ? 8000 : 180000);
+    }
+  };
+}
+module.exports={backfillOnce,createBackfillPacer};

@@ -4,7 +4,6 @@ const {randomUUID,randomBytes}=require('node:crypto');
 const {TOPIC,secretFor}=require('./youtube-websub.cjs');
 const {check}=require('./youtube-registry.cjs');
 const {recordMetric}=require('./youtube-quota-metrics.cjs');
-const {backfillOnce}=require('./youtube-catalog-backfill.cjs');
 async function runOnce({db,apiKey,callbackOrigin,master,fetchImpl=fetch,metric=()=>{}}) {
   const owner=randomUUID();
   const rpc=async(name,args)=>check(await db.rpc(name,args));
@@ -64,26 +63,5 @@ async function runOnce({db,apiKey,callbackOrigin,master,fetchImpl=fetch,metric=(
       retry_after:new Date(Date.now()+(success?0:300_000)).toISOString()}).eq('lease_owner',owner));
   }
 }
-async function main() {
-  require('dotenv').config({path:require('node:path').join(__dirname,'.env')});
-  if(process.env.YOUTUBE_REGISTRY_ENABLED!=='1')throw new Error('Registry worker must be explicitly enabled');
-  const websub=process.env.YOUTUBE_WEBSUB_ENABLED==='1';
-  const callback=websub?new URL(process.env.YOUTUBE_WEBSUB_CALLBACK_ORIGIN||''):null;
-  if(callback&&(callback.protocol!=='https:'||callback.username||callback.password||callback.pathname!=='/'||callback.search||callback.hash))throw new Error('Public HTTPS callback origin required');
-  const master=process.env.YOUTUBE_WEBSUB_SECRET,apiKey=process.env.YOUTUBE_CATALOG_API_KEY;
-  if((websub&&(!master||master.length<32))||!apiKey||!process.env.SUPABASE_SERVICE_ROLE_KEY||!process.env.SUPABASE_URL)throw new Error('Worker configuration missing');
-  const db=require('@supabase/supabase-js').createClient(process.env.SUPABASE_URL,process.env.SUPABASE_SERVICE_ROLE_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
-  let stopping=false;process.once('SIGTERM',()=>{stopping=true;});process.once('SIGINT',()=>{stopping=true;});
-  do {
-    try {
-      const updates=websub?await runOnce({db,apiKey,callbackOrigin:callback.origin,master,metric:recordMetric}):null;
-      const backfill=await backfillOnce({db,apiKey,metric:recordMetric});
-      console.info('[catalog-worker]',JSON.stringify({updates,backfill}));
-    }
-    catch {console.error('[catalog-worker] cycle failed; leased work will retry');if(!process.argv.includes('--loop'))process.exitCode=1;}
-    if(!process.argv.includes('--loop')||stopping)break;
-    await new Promise(resolve=>setTimeout(resolve,5000));
-  }while(!stopping);
-}
-if(require.main===module)main().catch(()=>{console.error('Catalog worker configuration/startup failed');process.exitCode=1;});
+if (require.main === module) console.info('[catalog-worker] Historical collection retired');
 module.exports={runOnce};

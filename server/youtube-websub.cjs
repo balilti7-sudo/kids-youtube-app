@@ -1,7 +1,7 @@
 'use strict';
 const {createHmac,timingSafeEqual} = require('node:crypto');
 const {SaxesParser} = require('saxes');
-const {CHANNEL,VIDEO,check} = require('./youtube-registry.cjs');
+const {CHANNEL,VIDEO} = require('./youtube-registry.cjs');
 const TOPIC = 'https://www.youtube.com/feeds/videos.xml?channel_id=';
 function secretFor(master,channel) {return createHmac('sha256',master).update(channel).digest('hex');}
 function validSignature(body,signature,secret) {
@@ -40,39 +40,6 @@ function parseNotification(body,channel) {
   parser.write(xml).close();
   return [...new Set(entries)];
 }
-function registerYoutubeWebSub(app) {
-  if(process.env.YOUTUBE_WEBSUB_ENABLED!=='1')return;
-  const master=process.env.YOUTUBE_WEBSUB_SECRET;
-  if(!master||master.length<32||!process.env.SUPABASE_URL||!process.env.SUPABASE_SERVICE_ROLE_KEY)throw new Error('WebSub configuration missing');
-  const {createClient}=require('@supabase/supabase-js');
-  const db=createClient(process.env.SUPABASE_URL,process.env.SUPABASE_SERVICE_ROLE_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
-  const route='/api/youtube/websub/:channel';
-  app.get(route,async(req,res)=>{
-    res.set('Cache-Control','no-store');
-    const channel=req.params.channel,q=req.query;
-    if(!CHANNEL.test(channel)||q['hub.mode']!=='subscribe'||q['hub.topic']!==TOPIC+channel||
-      typeof q['hub.challenge']!=='string'||q['hub.challenge'].length>2048||typeof q['hub.verify_token']!=='string')return res.sendStatus(400);
-    const seconds=Number(q['hub.lease_seconds']);
-    if(!Number.isInteger(seconds)||seconds<1||seconds>30*86400)return res.sendStatus(400);
-    try {
-      const row=check(await db.from('youtube_websub_subscriptions').select('verify_token,verify_until').eq('channel_id',channel).maybeSingle());
-      if(!row||row.verify_token!==q['hub.verify_token']||Date.parse(row.verify_until)<=Date.now())return res.sendStatus(403);
-      const updated=check(await db.from('youtube_websub_subscriptions').update({expires_at:new Date(Date.now()+seconds*1000).toISOString(),verify_token:null,verify_until:null})
-        .eq('channel_id',channel).eq('verify_token',row.verify_token).select('channel_id'));
-      if(!updated.length)return res.sendStatus(403);
-      return res.type('text/plain').send(q['hub.challenge']);
-    }catch{return res.sendStatus(503);}
-  });
-  app.post(route,require('express').raw({type:['application/atom+xml','application/xml','text/xml'],limit:'256kb'}),async(req,res)=>{
-    res.set('Cache-Control','no-store');
-    const channel=req.params.channel;
-    if(!CHANNEL.test(channel)||!Buffer.isBuffer(req.body))return res.sendStatus(400);
-    if(!validSignature(req.body,req.get('x-hub-signature'),secretFor(master,channel)))return res.sendStatus(403);
-    let ids;try{ids=parseNotification(req.body,channel);}catch{return res.sendStatus(400);}
-    try {
-      for(const id of ids)check(await db.rpc('catalog_enqueue_video',{p_channel:channel,p_video:id}));
-      return res.sendStatus(204);
-    }catch{return res.sendStatus(503);}
-  });
-}
+// Keep the legacy startup registration API without exposing an ingestion route.
+function registerYoutubeWebSub() {}
 module.exports={TOPIC,secretFor,validSignature,parseNotification,registerYoutubeWebSub};

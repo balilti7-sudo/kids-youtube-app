@@ -1,6 +1,6 @@
 'use strict';
 const { createHash } = require('node:crypto');
-const { createQuickPublisherLookup, validSongs } = require('./quick-song-publishers.cjs');
+const { validSongs } = require('./quick-song-publishers.cjs');
 const { cursors } = require('./youtube-local-search.cjs');
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -170,7 +170,7 @@ function createParentContentRoutes(options) {
     return !error && data === true;
   };
   const routes = new Map();
-  const quickPublishers = createQuickPublisherLookup(publisherDb, observePublishers, options.quickPublicFetch);
+  const quickPublishers = options.quickPublishers;
   routes.set('quick-song-publishers', createParentSearchHandler({...options, authorize: credentials => authorize(credentials, true), quickPublishers}));
   for (const snapshot of [false, true]) {
     routes.set(snapshot ? 'parent-playlist-page' : 'parent-content-search',
