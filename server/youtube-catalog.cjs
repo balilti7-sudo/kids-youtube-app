@@ -130,7 +130,13 @@ function createCatalog({ store, fetchUpstream, registry, metric = ()=>{}, diagno
       if (!value?.payload) metrics.unavailable++;
       // Bounded memory in each replica, durable cache and refresh leases in Postgres.
       if (memory.size >= 500) memory.delete(memory.keys().next().value);
-      memory.set(memoryKey,{value,expires:now()+(value?.payload ? 60_000 : 2000)});
+      // Only reuse public channel details for immutable IDs. Never cache a grant.
+      const channelHit = request.endpoint==='channels' && request.params.has('id') &&
+        !request.params.has('forHandle') && !request.params.has('forUsername') &&
+        !value?.stale && value?.payload?.items?.length>0 &&
+        request.params.get('id').split(',').every(id=>value.payload.items.some(item=>item.id===id));
+      const ttl = channelHit ? 300_000 : value?.payload ? 60_000 : 2000;
+      memory.set(memoryKey,{value,expires:now()+ttl});
       return value;
     }).catch(error => {
       if (error?.code !== 'SEARCH_BUSY') {
@@ -187,9 +193,9 @@ function registerYoutubeCatalog(app) {
   const catalog = createCatalog({store,metric:recordMetric,
     diagnostic:details=>console.info('[catalog-search-diagnostic]',JSON.stringify(details)),fetchUpstream:async request=>{
     const url=new URL('https://www.googleapis.com/youtube/v3/'+request.endpoint);
-    url.search=request.params.toString();url.searchParams.set('key',apiKey);
+    url.search=request.params.toString();
     if(request.endpoint==='videos')url.searchParams.set('part',request.params.get('part')+',status');
-    const response=await fetch(url,{signal:AbortSignal.timeout(8000)});
+    const response=await fetch(url,{headers:{'X-Goog-Api-Key':apiKey},redirect:'error',signal:AbortSignal.timeout(8000)});
     const payload=await response.json();
     if(response.ok&&request.endpoint==='videos'&&Array.isArray(payload.items)){
       payload.items=payload.items.filter(item=>item.status?.privacyStatus==='public');

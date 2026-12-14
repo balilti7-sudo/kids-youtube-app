@@ -14,8 +14,8 @@ function createApprovedBrowse({db,catalog,rpc,fetchOfficial,apiKey,store}){
     async readOfficial(ids){
       if(!await store.takeBudget('read'))throw Error('Read budget unavailable');
       const url=new URL('https://www.googleapis.com/youtube/v3/videos');
-      url.search=new URLSearchParams({part:'snippet,status,contentDetails,statistics',id:ids.join(','),fields:FIELDS,key:apiKey});
-      const response=await fetchOfficial(url,{signal:AbortSignal.timeout(8000),redirect:'error'});
+      url.search=new URLSearchParams({part:'snippet,status,contentDetails,statistics',id:ids.join(','),fields:FIELDS});
+      const response=await fetchOfficial(url,{headers:{'X-Goog-Api-Key':apiKey},signal:AbortSignal.timeout(8000),redirect:'error'});
       const body=await response.json();
       if(!response.ok){
         if(body?.error?.errors?.some(e=>['quotaExceeded','dailyLimitExceeded'].includes(e.reason)))
