@@ -93,7 +93,20 @@ function buildCorsOptions() {
 }
 
 const corsOptions = buildCorsOptions();
-app.use(cors(corsOptions));
+const defaultCors = cors(corsOptions);
+const catalogWebOrigin = 'https://kids-youtube-app.vercel.app';
+const catalogWebCors = cors({
+  origin: catalogWebOrigin, methods: ['POST'], allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: false, maxAge: 600,
+});
+app.use((req, res, next) => {
+  const method = req.method === 'OPTIONS' ? req.get('Access-Control-Request-Method') : req.method;
+  if (method === 'POST' && req.get('Origin') === catalogWebOrigin &&
+      /^\/api\/youtube\/catalog\/(channels|videos|playlistItems|search)$/.test(req.path)) {
+    return catalogWebCors(req, res, next);
+  }
+  return defaultCors(req, res, next);
+});
 app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '8mb' }));
 require('./youtube-catalog.cjs').registerYoutubeCatalog(app);
