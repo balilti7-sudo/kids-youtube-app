@@ -43,9 +43,11 @@ function createRegistry(db) {
     return null;
   }
   async function beginVideoRead(){
+    if (process.env.YOUTUBE_CHANNEL_ONLY_TESTER === '1') return null;
     return check(await db.rpc('catalog_begin_video_read'));
   }
   async function remember(request,payload,ticket) {
+    if (process.env.YOUTUBE_CHANNEL_ONLY_TESTER === '1') return;
     if(request.endpoint==='videos'){
       if(!ticket)throw new Error('Missing pre-fetch video observation ticket');
       check(await db.rpc('catalog_publish_video_page',{

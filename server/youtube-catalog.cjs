@@ -206,14 +206,19 @@ function registerYoutubeCatalog(app) {
     return {ok:response.ok,payload,status:response.status,quotaError:quotaReasons.length>0};
   }});
   // Validation is cached briefly per credential, never shared through public CDN caches.
-  const {browse,readVideos} = require('./approved-channel-browse.cjs').createApprovedBrowse({db,catalog,rpc,apiKey,store,fetchOfficial:fetch});
-  const maintenanceTick=process.env.YOUTUBE_APPROVED_METADATA_EXPIRY==='1'
+  const channelOnly = process.env.YOUTUBE_CHANNEL_ONLY_TESTER === '1';
+  const {createVerifiedPolicy,createPlaybackGrant}=require('./channel-only-playback.cjs');
+  const verifyFresh = channelOnly ? createVerifiedPolicy(rpc) : undefined;
+  const {browse,readVideos,readFresh} = require('./approved-channel-browse.cjs').createApprovedBrowse({db,catalog,rpc,apiKey,store,fetchOfficial:fetch,verifyFresh});
+  if(channelOnly)app.post('/api/youtube/playback-grant',createPlaybackGrant({db,readFresh,verify:verifyFresh}));
+  const maintenanceTick=!channelOnly && process.env.YOUTUBE_APPROVED_METADATA_EXPIRY==='1'
     ? require('./approved-metadata-expiry.cjs').scheduleApprovedMaintenance(rpc,readVideos) : null;
   const { createParentContentRoutes, createPublisherObserver } = require('./parent-content-search.cjs');
-  const observePublishers = createPublisherObserver(db);
+  // Tester discovery uses provider responses only. Playback independently rechecks ownership.
+  const observePublishers = channelOnly ? async () => true : createPublisherObserver(db);
   const parentRoutes = createParentContentRoutes({
     async quickPublishers(songs, cancelled) {
-      const rows = await readVideos(songs.map(song => song.id));
+      const rows = await (channelOnly ? readFresh : readVideos)(songs.map(song => song.id));
       if (cancelled()) return [];
       const publishers = rows.filter(Boolean).map(row => ({id:row.id, channelId:row.snippet.channelId}));
       if (publishers.length && !await observePublishers(publishers)) throw Error('Publisher verification unavailable');
@@ -262,10 +267,10 @@ function registerYoutubeCatalog(app) {
       }
       const result=identity.userId ? await resolveCatalogMetadata(request.endpoint === 'videos' ? {
           async resolve(selected) {
-            const rows = await readVideos(selected.params.get('id').split(','));
+            const rows = await (channelOnly ? readFresh : readVideos)(selected.params.get('id').split(','));
             return {payload:{kind:'youtube#videoListResponse',items:rows.filter(Boolean)},stale:false};
           }
-        } : catalog,request,true,observePublishers)
+        } : catalog,request,!channelOnly,observePublishers)
         : await browse(request,authorization.slice(6));
       if(!result)return res.status(503).set('Retry-After','2').json({error:{message:'הרשימה מתעדכנת. נסו שוב בעוד זמן קצר.'}});
       res.set('X-SafeTube-Catalog-Stale',result.stale?'1':'0');

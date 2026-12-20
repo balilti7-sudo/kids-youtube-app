@@ -5,6 +5,7 @@ const {TOPIC,secretFor}=require('./youtube-websub.cjs');
 const {check}=require('./youtube-registry.cjs');
 const {recordMetric}=require('./youtube-quota-metrics.cjs');
 async function runOnce({db,apiKey,callbackOrigin,master,fetchImpl=fetch,metric=()=>{}}) {
+  if (process.env.YOUTUBE_CHANNEL_ONLY_TESTER === '1') return {subscriptions:0,videos:0};
   const owner=randomUUID();
   const rpc=async(name,args)=>check(await db.rpc(name,args));
   const subscriptions=await rpc('catalog_claim_subscription',{p_owner:owner});

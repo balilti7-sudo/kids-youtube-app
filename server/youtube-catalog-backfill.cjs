@@ -4,6 +4,7 @@ const {VIDEO,check}=require('./youtube-registry.cjs');
 
 
 async function backfillOnce({db,apiKey,fetchImpl=fetch,metric=()=>{}}){
+  if (process.env.YOUTUBE_CHANNEL_ONLY_TESTER === '1') return {pages:0};
   const owner=randomUUID();
   const rpc=async(name,args)=>check(await db.rpc(name,args));
   const [job]=await rpc('catalog_claim_backfill',{p_owner:owner});

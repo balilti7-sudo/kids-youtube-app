@@ -105,4 +105,4 @@ function durationSeconds(value){
   const n=Math.floor(Number(m[1]||0)*86400+Number(m[2]||0)*3600+Number(m[3]||0)*60+Number(m[4]||0));
   return Number.isSafeInteger(n) && n<=2147483647 ? n:null;
 }
-module.exports={createVideoMetadataReader,ephemeralMap};
+module.exports={createVideoMetadataReader,ephemeralMap,durationSeconds};

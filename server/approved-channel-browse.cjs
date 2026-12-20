@@ -8,10 +8,9 @@ function list(rows,key){
   if(!Array.isArray(rows))throw Error('Missing policy');
   return new Set(rows.map(row=>row[key]));
 }
-function createApprovedBrowse({db,catalog,rpc,fetchOfficial,apiKey,store}){
+function createApprovedBrowse({db,catalog,rpc,fetchOfficial,apiKey,store,verifyFresh}){
   const playlistOwners=ephemeralMap('until');
-  const read=createVideoMetadataReader({
-    async readOfficial(ids){
+  async function readOfficial(ids){
       if(!await store.takeBudget('read'))throw Error('Read budget unavailable');
       const url=new URL('https://www.googleapis.com/youtube/v3/videos');
       url.search=new URLSearchParams({part:'snippet,status,contentDetails,statistics',id:ids.join(','),fields:FIELDS});
@@ -23,7 +22,9 @@ function createApprovedBrowse({db,catalog,rpc,fetchOfficial,apiKey,store}){
         throw Error('YouTube details unavailable');
       }
       return body;
-    },
+  }
+  const readFresh=createVideoMetadataReader({readOfficial,observe:async()=>{},unavailable:async()=>{}});
+  const read=createVideoMetadataReader({readOfficial,
     observe:items=>rpc('catalog_observe_approved_metadata',{p_items:items}),
     unavailable:ids=>rpc('catalog_mark_metadata_unavailable',{p_ids:ids})
   });
@@ -51,6 +52,11 @@ function createApprovedBrowse({db,catalog,rpc,fetchOfficial,apiKey,store}){
     const {endpoint,params}=request;
     const ids=(params.get('id')||'').split(',').filter(Boolean);
     if(endpoint==='videos'){
+      if(verifyFresh){
+        const rows=(await readFresh(ids)).filter(Boolean);
+        const policy=await verifyFresh({token},rows);
+        return {stale:false,payload:{kind:'youtube#videoListResponse',items:rows.filter(r=>policy.get(r.id)==='allowed')}};
+      }
       const [explicit,known]=await Promise.all(['catalog_child_candidate_ids','catalog_child_allowed_ids'].map(name=>eligible(token,ids,name)));
       const candidates=ids.filter(id=>explicit.has(id)||known.has(id));
       const rows=await read(candidates,{alreadyVerified:known});
@@ -79,14 +85,15 @@ function createApprovedBrowse({db,catalog,rpc,fetchOfficial,apiKey,store}){
       // Require provider owner evidence before expanding any track.
       items=items.filter(row=>row.snippet?.videoOwnerChannelId===owner && VIDEO.test(row.snippet?.resourceId?.videoId||''));
       const videoIds=[...new Set(items.map(row=>row.snippet.resourceId.videoId))];
-      const verified=await read(videoIds);
+      const transient=Boolean(verifyFresh && uploads);
+      const verified=await (transient ? readFresh : read)(videoIds);
       const matching=new Set(verified.filter(row=>row?.snippet?.channelId===owner).map(row=>row.id));
-      const allowed=await eligible(token,videoIds,'catalog_child_allowed_ids');
+      const allowed=transient ? new Set([...(await verifyFresh({token},verified.filter(Boolean)))].filter(([,d])=>d==='allowed').map(([id])=>id)) : await eligible(token,videoIds,'catalog_child_allowed_ids');
       items=items.filter(row=>matching.has(row.snippet.resourceId.videoId)&&allowed.has(row.snippet.resourceId.videoId));
     }
     await checkChannel(token,channels);
     return {stale:false,payload:{...result.payload,items}};
   }
-  return {browse,readVideos:read};
+  return {browse,readVideos:read,readFresh};
 }
 module.exports={createApprovedBrowse};
