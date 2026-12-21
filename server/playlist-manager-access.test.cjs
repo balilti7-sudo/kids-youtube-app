@@ -1,0 +1,12 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {canUsePlaylistRequest}=require('./playlist-manager-access.cjs');
+const r=(endpoint,id)=>({endpoint,params:new URLSearchParams(id?{playlistId:id}:{})});
+const real=r('playlistItems','PL_normal_playlist_001');
+const policy=async id=>id==='chosen';
+const access=(request,userId,verifyManager=policy)=>canUsePlaylistRequest({request,userId,verifyManager});
+test('manager can browse real playlists and their videos',async()=>{assert.equal(await access(r('playlists'),'chosen'),true);assert.equal(await access(real,'chosen'),true)});
+test('customer and paired child cannot browse playlists',async()=>{for(const id of ['customer',null]){assert.equal(await access(r('playlists'),id),false);assert.equal(await access(real,id),false)}});
+test('server policy failures deny',async()=>{assert.equal(await access(real,'chosen',async()=>{throw Error()}),false);assert.equal(await access(real,'chosen',async()=>null),false)});
+test('ordinary approved-channel paths keep their existing policy',async()=>{for(const item of [r('playlistItems','UU'+'x'.repeat(22)),r('playlistItems','UUSH'+'x'.repeat(22)),r('videos'),r('channels')])assert.equal(await access(item,null,async()=>{throw Error()}),true);assert.equal(await access(r('playlistItems','UUshort'),'customer'),false)});

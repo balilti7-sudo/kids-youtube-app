@@ -1,5 +1,6 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
+const { canUsePlaylistRequest } = require('./playlist-manager-access.cjs');
 const { createSearchQueue } = require('./search-queue.cjs');
 const localSearch = require('./youtube-local-search.cjs');
 const {recordMetric}=require('./youtube-quota-metrics.cjs');
@@ -248,6 +249,10 @@ function registerYoutubeCatalog(app) {
         identity={userId,expires:Date.now()+30_000,count:0};authCache.set(authKey,identity);
       }
       if(++identity.count>120)return res.status(429).set('Retry-After','30').json({error:{message:'Please retry shortly'}});
+      if (!await canUsePlaylistRequest({request, userId:identity.userId, async verifyManager(userId) {
+        const result = await db.rpc('safetube_playlist_manager_matches', { p_user_id:userId });
+        return !result.error && result.data === true;
+      }})) return res.status(403).json({error:{message:'Playlist manager required'}});
       if(!identity.userId)maintenanceTick?.();
       if(isSearch){
         const result=await localSearch.search({route,body:req.body,identity,credential:authorization,db,catalog,canonicalRequest,secret:serviceKey,metric:recordMetric});
