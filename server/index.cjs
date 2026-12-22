@@ -67,18 +67,18 @@ function buildCorsOptions() {
       'X-Requested-With',
       'X-Media-Bridge-Api-Key',
       'X-Media-Bridge-Welcome-Key',
+      'X-SafeTube-Device',
+      'X-SafeTube-Install',
     ],
     maxAge: 86400,
   };
-  if (!raw || raw === '*') {
-    return { ...common, origin: true };
-  }
   const allowed = new Set(
     raw
       .split(/[,\s]+/)
       .map((s) => s.trim())
-      .filter(Boolean)
+      .filter(s => s && s !== '*')
   );
+  allowed.add('https://localhost'); // Capacitor Android WebView, exact HTTPS origin only.
   return {
     ...common,
     origin(origin, callback) {
@@ -86,8 +86,7 @@ function buildCorsOptions() {
         callback(null, true);
         return;
       }
-      console.warn(`[cors] blocked origin: ${origin}`);
-      callback(new Error(`CORS origin not allowed: ${origin}`));
+      callback(Object.assign(new Error('CORS origin not allowed'), { status: 403 }));
     },
   };
 }
@@ -105,11 +104,18 @@ app.use((req, res, next) => {
       /^\/api\/youtube\/catalog\/(channels|videos|playlistItems|search)$/.test(req.path)) {
     return catalogWebCors(req, res, next);
   }
-  return defaultCors(req, res, next);
+  return defaultCors(req, res, (error) => {
+    if (error?.status !== 403) return next(error);
+    // Distinguish wake-ups from API calls without logging credentials or video IDs.
+    const route = req.path === '/health' ? 'health' : req.path.match(/^\/api\/[a-z-]+/)?.[0] || 'other';
+    console.warn('[cors] rejected', req.method, route);
+    return res.sendStatus(403);
+  });
 });
 app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '8mb' }));
-require('./youtube-catalog.cjs').registerYoutubeCatalog(app);
+const playbackGrant = require('./youtube-catalog.cjs').registerYoutubeCatalog(app);
+const requirePlayback = require('./legacy-playback.cjs').legacyPlayback(playbackGrant);
 if (process.env.YOUTUBE_WEBSUB_ENABLED === '1') require('./youtube-websub.cjs').registerYoutubeWebSub(app);
 
 void import('./register-email-routes.mjs')
@@ -1031,13 +1037,11 @@ function proxyUpstreamMedia(req, res, upstreamUrl, proxyOpts = {}) {
           lk === 'content-type' ||
           lk === 'content-length' ||
           lk === 'content-range' ||
-          lk === 'accept-ranges' ||
-          lk === 'cache-control'
+          lk === 'accept-ranges'
         ) {
           res.setHeader(key, value);
         }
       }
-      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader(
         'Access-Control-Expose-Headers',
         'Content-Length, Content-Range, Accept-Ranges'
@@ -1263,7 +1267,7 @@ app.get('/api/youtube/metadata/:videoId', async (req, res) => {
  * Resolve a googlevideo URL via InnerTube on the bridge (no browser → YouTube CORS).
  * Frontend calls this instead of bundling youtubei.js against youtube.com directly.
  */
-app.get('/api/youtube/resolve/:videoId', async (req, res) => {
+app.get('/api/youtube/resolve/:videoId', requirePlayback, async (req, res) => {
   const { videoId } = req.params;
   if (!/^[\w-]{11}$/.test(videoId)) {
     return res.status(400).json({ error: 'invalid videoId' });
@@ -1298,71 +1302,20 @@ app.get('/api/youtube/resolve/:videoId', async (req, res) => {
   }
 });
 
-/**
- * Generic CORS-safe proxy for youtubei.js fetch (browser → bridge → YouTube).
- * Prefer GET /api/youtube/resolve/:videoId when possible (single round-trip).
- */
-app.post('/api/youtube/innertube-proxy', requireBridgeApiSecret, async (req, res) => {
-  if (!useClientStreamResolve()) {
-    return res.status(403).json({ error: 'client_resolve_disabled' });
-  }
+// Arbitrary upstream URLs cannot be bound to the approved video. Keep the
+// existing bridge check, but never forward bytes or seed the shared cache.
+app.post('/api/youtube/innertube-proxy', requireBridgeApiSecret, (_req, res) => res.sendStatus(403));
+app.post('/api/stream/:videoId/client-ready', requirePlayback, (_req, res) => res.sendStatus(403));
 
-  try {
-    const forwarded = await innertubeProxy.forwardInnertubeRequest(req.body, {
-      userAgent: MEDIA_USER_AGENT,
-    });
-    res.status(200).json(forwarded);
-  } catch (err) {
-    const code = err?.code === 'INVALID_PROXY_URL' ? 400 : 502;
-    console.error('[/api/youtube/innertube-proxy] failed:', err?.message || err);
-    res.status(code).json({
-      error: err?.code || 'innertube_proxy_failed',
-      detail: err?.message || 'proxy failed',
-    });
-  }
-});
-
-/**
- * Client-side InnerTube resolver registers a googlevideo URL for proxied playback.
- * The bridge never runs yt-dlp here — it only stores the URL and serves /api/media.
- */
-app.post('/api/stream/:videoId/client-ready', async (req, res) => {
-  const { videoId } = req.params;
-  if (!/^[\w-]{11}$/.test(videoId)) {
-    return res.status(400).json({ error: 'invalid videoId' });
-  }
-  if (!useClientStreamResolve()) {
-    return res.status(403).json({
-      error: 'client_resolve_disabled',
-      detail: 'Set USE_CLIENT_STREAM_RESOLVE=1 on the bridge',
-    });
-  }
-
-  const quality = normalizeStreamQuality(req.body?.quality);
-  const playbackUrl = String(req.body?.playbackUrl || req.body?.url || '').trim();
-  if (!isAllowedClientPlaybackUrl(playbackUrl)) {
-    return res.status(400).json({ error: 'invalid_playback_url' });
-  }
-
-  const cacheKey = resolveCacheKey(videoId, quality);
-  const mime = String(req.body?.mime || req.body?.mimeType || 'video/mp4');
-  const entry = buildResolveCacheEntry(playbackUrl, {
-    quality,
-    mime,
-    source: 'client',
-    proxied: true,
-    requestedQuality: quality,
+app.get('/api/stream/:videoId/status', requirePlayback, (req, res, next) => {
+  sendStreamStatus(req, res).catch((err) => {
+    if (res.headersSent || !useIngestWorker()) return next(err);
+    console.error('[stream-status] lookup failed:', err.message);
+    return res.status(503).json({ error: 'QUEUE_UNAVAILABLE', retryAfterSec: 15 });
   });
-  resolveCache.set(cacheKey, entry);
-
-  console.log(
-    `[client-ready] video=${videoId} quality=${quality} cached for media proxy (${playbackUrl.slice(0, 72)}…)`
-  );
-
-  return res.json(buildStreamJsonResponse(req, videoId, quality, entry));
 });
 
-app.get('/api/stream/:videoId/status', async (req, res) => {
+async function sendStreamStatus(req, res) {
   const { videoId } = req.params;
 
   if (!/^[\w-]{11}$/.test(videoId)) {
@@ -1452,9 +1405,9 @@ app.get('/api/stream/:videoId/status', async (req, res) => {
     return res.json(buildStreamJsonResponse(req, videoId, rawQuality, restarted.cached));
   }
   return res.status(202).json(buildProcessingStatusResponse(req, videoId, rawQuality, restarted));
-});
+}
 
-app.get('/api/stream/:videoId', async (req, res) => {
+app.get('/api/stream/:videoId', requirePlayback, async (req, res) => {
   const { videoId } = req.params;
 
   if (!/^[\w-]{11}$/.test(videoId)) {
@@ -1529,7 +1482,7 @@ app.get('/api/stream/:videoId', async (req, res) => {
   }
 });
 
-app.get('/api/media/:videoId', async (req, res) => {
+app.get('/api/media/:videoId', requirePlayback, async (req, res) => {
   const { videoId } = req.params;
 
   if (!/^[\w-]{11}$/.test(videoId)) {
